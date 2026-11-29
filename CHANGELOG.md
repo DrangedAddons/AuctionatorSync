@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.5.5
+- The minimap button's clicks are swapped: **left-click opens the Price List**, right-click the settings. The addon list button at the top of the minimap does the same.
+
 ## 1.5.4
 A Price List (`/ah`) that opens at once and doesn't stall the game while a sync runs.
 - **Fixed a freeze every 5 seconds during syncs.** With the Price List open, every price that came in made it rebuild and re-sort all of its rows every 5 seconds (about a third of a second each time with 51,000 prices). Now only the rows whose prices changed are updated: in the default name sort a price change is a plain update, in other sorts the moved rows are slotted back into place.

@@ -8,7 +8,7 @@ local OPTIONS = {
   { key = "announce", label = "Show chat messages",
     tip = "Sign-in and sync messages in chat. Replies to /async commands and Sync now always show." },
   { key = "minimapShown", label = "Show minimap button",
-    tip = "Left-click it for these settings, right-click for the Price List.",
+    tip = "Left-click it for the Price List, right-click for these settings.",
     get = function() return not ns.db.minimap.hide end,
     onClick = function(on) ns.SetMinimapShown(on) end },
 }

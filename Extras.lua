@@ -7,7 +7,7 @@ local LDB = LibStub and LibStub("LibDataBroker-1.1", true)
 local DBI = LibStub and LibStub("LibDBIcon-1.0", true)
 
 ----------------------------------------------------------------------------------------------
--- Minimap button: left-click the settings window, right-click the Price List, drag to move
+-- Minimap button: left-click the Price List, right-click the settings window, drag to move
 
 function ns.SetMinimapShown(on)
   ns.db.minimap.hide = not on
@@ -22,12 +22,12 @@ local function SetupMinimap()
     text = "AuctionatorSync",
     icon = ICON,
     OnClick = function(_, button)
-      if button == "RightButton" then ns.TogglePriceList() else ns.ToggleWindow() end
+      if button == "RightButton" then ns.ToggleWindow() else ns.TogglePriceList() end
     end,
     OnTooltipShow = function(tt)
       tt:AddLine("AuctionatorSync")
-      tt:AddLine("|cffffd100Left-click|r: settings", 1, 1, 1)
-      tt:AddLine("|cffffd100Right-click|r: Price List", 1, 1, 1)
+      tt:AddLine("|cffffd100Left-click|r: Price List", 1, 1, 1)
+      tt:AddLine("|cffffd100Right-click|r: settings", 1, 1, 1)
       tt:AddLine("|cffffd100Drag|r to move this button", 1, 1, 1)
     end,
   })
@@ -36,7 +36,7 @@ end
 
 -- The addon list button at the top of the minimap (AddonCompartmentFunc in the .toc).
 function AuctionatorSync_OnCompartmentClick(_, button)
-  if button == "RightButton" then ns.TogglePriceList() else ns.ToggleWindow() end
+  if button == "RightButton" then ns.ToggleWindow() else ns.TogglePriceList() end
 end
 
 ----------------------------------------------------------------------------------------------
