@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.5.6
+- **Favorites are shared with Auctionator, both ways.** Starring an item in the Price List (`/ah`) also adds it to Auctionator's Favourites (the first group in its Selling tab), and starring one there adds it here. Unstarring on either side removes it from both. Suffix gear goes across as itself ("of the Whale"). The first time, the two lists are merged; nothing is removed. Battle pets stay in the Price List only.
+
 ## 1.5.5
 - The minimap button's clicks are swapped: **left-click opens the Price List**, right-click the settings. The addon list button at the top of the minimap does the same.
 

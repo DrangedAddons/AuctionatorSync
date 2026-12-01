@@ -963,7 +963,12 @@ end
 ToggleFavorite = function(key)
   local favs = Favorites()
   favs[key] = (not favs[key]) or nil
+  if ns.FavoriteToggled then ns.FavoriteToggled(key, favs[key] == true) end -- Auctionator's too
   Refresh()
+end
+-- FavoriteSync.lua: starred or unstarred in Auctionator
+function ns.FavoritesChanged()
+  if win and win:IsShown() then Refresh() end
 end
 
 local function Build()
