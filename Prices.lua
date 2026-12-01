@@ -860,7 +860,7 @@ local function RefreshList()
   win.filterButton:SetText(filtering and "|cff66ccffFilter *|r" or "Filter")
   win.filterClear:SetEnabled(filtering)
   list.empty:SetText(state.favorites and state.search == "" and not filtering
-    and "No favorites yet. Click the star on a row (or right-click the row) to add one."
+    and "No favorites yet. Click the star on a row to add one."
     or "No prices match.")
   list.empty:SetShown(#rows == 0)
   for _, h in ipairs(list.headings) do
@@ -1639,20 +1639,13 @@ local function Build()
       local _, link = GetInfo(itemString)
       GameTooltip:SetHyperlink(link or itemString)
       GameTooltip:AddLine("Shift-click: link it in chat", 0.6, 0.6, 0.6)
-      GameTooltip:AddLine(Favorites()[self.row.key] and "Right-click: remove from favorites"
-        or "Right-click: add to favorites", 0.6, 0.6, 0.6)
       GameTooltip:Show()
     end)
     l:SetScript("OnLeave", GameTooltip_Hide)
-    l:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-    l:SetScript("OnClick", function(self, button)
-      if button == "RightButton" then
-        if self.row then
-          ToggleFavorite(self.row.key)
-          if self:IsMouseOver() and self:GetScript("OnEnter") then self:GetScript("OnEnter")(self) end
-        end
-        return
-      end
+    -- left clicks only: favorites are the star's job, and right clicks (with any modifier) are
+    -- left to other addons' tooltip clicks, like TooltipExtras' Shift + right-click link
+    l:RegisterForClicks("LeftButtonUp")
+    l:SetScript("OnClick", function(self)
       if self.row then LinkClick(self.row) end
     end)
     list.lines[i] = l

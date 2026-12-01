@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.7
+- **Favorites are shared with the auction house's own favorites too** (the star in Browse Auctions), both ways, on top of Auctionator's. Star or unstar an item in any of the three, the Price List, Auctionator or the auction house, and the other two follow. The game only lets addons change its favorites while the auction house is open, so changes made away from it are passed on the next time you open it; while it's open they go across at once. The first time, the lists are merged; nothing is removed.
+- Suffix gear reaches the auction house's favorites once the game has shown that item (in its favorites or a search). Plain items and other gear go straight across.
+- If the auction house's favorites list is full, new favorites stay in the Price List and Auctionator, and the log says so once.
+- **Right-clicking a row in the Price List no longer adds or removes a favorite.** Only the star does, so right clicks (like TooltipExtras' Shift + right-click link) don't change your favorites by accident.
+
 ## 1.5.6
 - **Favorites are shared with Auctionator, both ways.** Starring an item in the Price List (`/ah`) also adds it to Auctionator's Favourites (the first group in its Selling tab), and starring one there adds it here. Unstarring on either side removes it from both. Suffix gear goes across as itself ("of the Whale"). The first time, the two lists are merged; nothing is removed. Battle pets stay in the Price List only.
 

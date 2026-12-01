@@ -180,7 +180,10 @@ Reconcile = function()
       if Shareable(key) then shared[key] = true end
     end
     ns.db.favoritesShared = shared
-    if oursChanged and ns.FavoritesChanged then ns.FavoritesChanged() end
+    if oursChanged then
+      if ns.FavoritesChanged then ns.FavoritesChanged() end
+      if ns.BlizzardFavoritesSoon then ns.BlizzardFavoritesSoon() end
+    end
   end)
 end
 
@@ -191,6 +194,8 @@ end
 
 -- Prices.lua: a star clicked in the Price List.
 function ns.FavoriteToggled(key, on)
+  -- the auction house's own favorites too (AHFavorites.lua), while it's open
+  if ns.BlizzardFavoriteToggled then ns.BlizzardFavoriteToggled(key, on) end
   if not Shareable(key) then return end
   local base = ns.db.favoritesShared
   if base then base[key] = on and true or nil end
