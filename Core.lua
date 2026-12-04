@@ -120,7 +120,8 @@ end
 events:SetScript("OnEvent", function(_, event, ...)
   for _, fn in ipairs(handlers[event] or {}) do
     local ok, err = pcall(fn, ...)
-    if not ok then ns.Print("|cffff5555error in %s:|r %s", event, tostring(err)) end
+    -- into the sync log, not chat: the sync recovers by itself (watchdog, retries)
+    if not ok then ns.Log("error in %s: %s", event, tostring(err)) end
   end
 end)
 
