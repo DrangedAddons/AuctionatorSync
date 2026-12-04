@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.5.8
+- Fixed "error in CHAT_MSG_SYSTEM: invalid key to 'next'" in chat. When a player you were syncing from went offline mid-sync, moving their part of the sync to another player could break the loop doing it, leaving that part unmoved. The same could happen in the check that runs every 30 seconds for players who went offline, and in the check for stalled players.
+
 ## 1.5.7
 - **Favorites are shared with the auction house's own favorites too** (the star in Browse Auctions), both ways, on top of Auctionator's. Star or unstar an item in any of the three, the Price List, Auctionator or the auction house, and the other two follow. The game only lets addons change its favorites while the auction house is open, so changes made away from it are passed on the next time you open it; while it's open they go across at once. The first time, the lists are merged; nothing is removed.
 - Suffix gear reaches the auction house's favorites once the game has shown that item (in its favorites or a search). Plain items and other gear go straight across.

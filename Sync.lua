@@ -1136,10 +1136,23 @@ local SendPiece -- forward declaration (pieces re-send themselves on reassignmen
 local NextPiece -- forward declaration (a free host takes the next queued piece)
 local CompareTimedOut -- forward declaration (StartHandshake arms it, the watchdog backs it up)
 
+-- The pieces under way, as a list. Loops that may kick a piece walk this copy: kicking hands
+-- the piece to a new host, which adds to join.pieces, and adding to a table mid-pairs() breaks
+-- the loop ("invalid key to 'next'").
+local function OpenPieces()
+  local list = {}
+  for _, piece in pairs(join.pieces) do
+    if not piece.done then list[#list + 1] = piece end
+  end
+  table.sort(list, function(a, b) return a.id < b.id end)
+  return list
+end
+
 -- Drop a piece whose host went silent (or offline): tell it to stop, stop our upload, let it
 -- sit out a while, and put the piece back at the front of the queue for another host. Pieces
 -- already finished stay merged. No host left: end cleanly, keep what arrived, retry later.
 local function KickPiece(piece, why, bench)
+  if not join or join.pieces[piece.id] ~= piece then return end -- already moved or finished
   local old = piece.host
   if piece.up then piece.up.cancelled = true end
   if piece.timer then piece.timer:Cancel() end
@@ -1454,8 +1467,8 @@ end
 -- A host we're pulling a piece from reloaded or went offline: move that piece now.
 ns.OnPeerLost = function(key, why)
   if not join then return end
-  for _, piece in pairs(join.pieces) do
-    if not piece.done and ns.ShortName(piece.host.name) == key then
+  for _, piece in ipairs(OpenPieces()) do
+    if ns.ShortName(piece.host.name) == key then
       KickPiece(piece, why, false)
       if not join then return end
     end
@@ -1763,7 +1776,7 @@ local function Watchdog()
   -- A piece is only moved when not one chunk has crossed between us and its host, either way,
   -- for STALL_TIMEOUT. Slow is fine; silent isn't.
   local busy = false
-  for _, piece in pairs(join.pieces) do
+  for _, piece in ipairs(OpenPieces()) do
     if not piece.done then
       busy = true
       local h = piece.host
@@ -1796,7 +1809,10 @@ end)
 
 C_Timer.NewTicker(30, function()
   if not ns.store or not ns.RealmKey() or ns.state == "starting" then return end
-  for _, peer in pairs(ns.peers) do
+  -- a copy: CancelTransfersTo can set off a lot (moving handshake pieces, retries)
+  local peers = {}
+  for _, peer in pairs(ns.peers) do peers[#peers + 1] = peer end
+  for _, peer in ipairs(peers) do
     if not peer.gone and peer.lastSeen and not ns.IsPeerOnline(peer) then
       peer.gone = true
       peer.lastHeard = nil
