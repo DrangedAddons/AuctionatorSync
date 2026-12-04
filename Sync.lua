@@ -366,6 +366,12 @@ local function OnLocalPrice(key, price, available)
   PriceChanged(key)
   local before = known[key]
   if before == price then return end -- same price seen again: nothing changed
+  if not next(pending) then
+    -- first unshared price: tell everyone (they keep the master list until it's shared), and
+    -- if this didn't come from the auction house window or a scan, share it after the delay
+    ns.AnnounceState()
+    if ns.ShareLater then ns.ShareLater() end
+  end
   if pending[key] == nil then pending[key] = before or 0 end
   Track(key, before, price)
   NoteChange(r, key, price, before, nil)
@@ -573,7 +579,10 @@ local function Apply(r, key, price, available, ts, force)
   data[key] = entry
   Track(key, was, price)
   known[key] = price
-  pending[key] = nil -- a newer price from a friend replaces ours: nothing of ours left to share
+  if pending[key] ~= nil then
+    pending[key] = nil -- a newer price from a friend replaces ours: nothing of ours left to share
+    if not next(pending) then ns.AnnounceState() end
+  end
 
   local day = floor((ts - DayZero()) / 86400)
   if not db.cutoffDay or day > db.cutoffDay then
@@ -789,6 +798,7 @@ local function StateMsg(t)
     st2 = (ns.SendAmounts and select(2, ns.SendAmounts())) or nil, hc = ns.MyHostsCount and ns.MyHostsCount() or nil,
     tg = ns.MyTarget and ns.MyTarget() or nil, rp = ns.ReceiveProgress and ns.ReceiveProgress() or nil,
     sp = ns.SendProgress and ns.SendProgress() or nil,
+    un = ns.Unshared() and 1 or nil, -- prices not shared yet (at the auction house): not the master list yet
     nh = 1 } -- nh: keeps a neutral auction house list (1.4.0+), so it can answer NREQ
 end
 
@@ -837,10 +847,21 @@ function ns.Master()
     votes[d] = (votes[d] or 0) + 1
     newest[d] = math.max(newest[d] or 0, tonumber(nt) or 0)
   end
-  if ns.state == "ready" and not rebuilding and not incomplete then Vote(ns.Fingerprint(), newestTs) end
-  for _, peer in pairs(ns.peers) do
-    if ns.IsPeerOnline(peer) and Compatible(peer) and peer.st == "ready" then Vote(peer.d, peer.nt) end
+  -- Lists holding prices that haven't gone out yet (someone at the auction house, or mid-scan)
+  -- don't count: they'd lead for the whole visit and turn everyone else "not in sync". They
+  -- count again once shared. Only if everyone is in that state are they counted anyway.
+  local function Count(withUnshared)
+    if ns.state == "ready" and not rebuilding and not incomplete and (withUnshared or not ns.Unshared()) then
+      Vote(ns.Fingerprint(), newestTs)
+    end
+    for _, peer in pairs(ns.peers) do
+      if ns.IsPeerOnline(peer) and Compatible(peer) and peer.st == "ready" and (withUnshared or not peer.un) then
+        Vote(peer.d, peer.nt)
+      end
+    end
   end
+  Count(false)
+  if not next(votes) then Count(true) end
   local best
   for d, n in pairs(votes) do
     if not best or newest[d] > newest[best] or (newest[d] == newest[best]
@@ -920,7 +941,10 @@ function ns.ShareChanges(why)
     end
   end
   wipe(pending)
-  if #list == 0 then return end
+  if #list == 0 then
+    ns.AnnounceState() -- nothing left unshared
+    return
+  end
   local online = 0
   for _, peer in pairs(ns.peers) do
     if ns.IsPeerOnline(peer) and Compatible(peer) then online = online + 1 end
@@ -931,6 +955,7 @@ function ns.ShareChanges(why)
     return
   end
   ns.Log("%s changed %s: sharing with %s", why, ns.Plural(#list, "price"), ns.Plural(online, "player"))
+  ns.lastShare = GetTime()
   ns.SendEntries(nil, list, "NORMAL")
   MarkSynced()
   ns.AnnounceState()
@@ -1434,6 +1459,7 @@ local function NoteState(peer, msg, isHello)
   peer.hc, peer.tg, peer.rp, peer.sp = tonumber(msg.hc), msg.tg, tonumber(msg.rp), tonumber(msg.sp)
   peer.ph = msg.ph
   peer.nh = msg.nh and true or nil
+  peer.un = msg.un and true or nil
   peer.hs, peer.hd, peer.ht = msg.hs, tonumber(msg.hd), tonumber(msg.ht)
   peer.ra, peer.rt, peer.sa, peer.st2 = tonumber(msg.ra), tonumber(msg.rt), tonumber(msg.sa), tonumber(msg.st2)
   peer.lastHeard = ns.Now()
@@ -1858,7 +1884,10 @@ local function ScanEnded(completed)
     local r = Realm()
     if r then r.lastFullScan = ns.Now() end
     ns.ShareChanges(ns.MyName() .. "'s scan")
+  elseif next(pending) then
+    ns.ShareLater() -- failed or timed out: what it did see still goes out
   end
+  ns.AnnounceState()
   if deferred ~= nil then
     local verbose = deferred
     deferred = nil
@@ -1870,6 +1899,7 @@ local function OnScanEvent(kind)
   if kind == "start" then
     ns.Log("Auctionator scan started")
     scanning = true
+    ns.AnnounceState()
     if scanTimer then scanTimer:Cancel() end
     scanTimer = C_Timer.NewTimer(SCAN_TIMEOUT, function() ScanEnded(false) end)
   elseif kind == "complete" then
@@ -1915,9 +1945,36 @@ function ns.WatchScans()
   if not ok then ns.Log("couldn't watch Auctionator scans: %s", tostring(err)) end
 end
 
--- Prices from ordinary searches go out when you close the auction house.
+-- Prices from ordinary searches go out once you've closed the auction house: SHARE_DELAY
+-- seconds after, and at least SHARE_SPACING after the last share. Opening it again in between
+-- holds them until the next close, so opening and closing it quickly sends one share, not many.
+local SHARE_DELAY = 15
+local SHARE_SPACING = 60
+local ahOpen, shareTimer = false, nil
+ns.lastShare = -math.huge
+
+function ns.Unshared()
+  return scanning or next(pending) ~= nil
+end
+
+function ns.ShareLater()
+  if ahOpen or scanning then return end -- the close or the scan's end schedules it
+  if shareTimer then shareTimer:Cancel() end
+  local wait = math.max(SHARE_DELAY, ns.lastShare + SHARE_SPACING - GetTime())
+  shareTimer = C_Timer.NewTimer(wait, function()
+    shareTimer = nil
+    if not ahOpen and not scanning then ns.ShareChanges(ns.MyName() .. "'s auction house searches") end
+  end)
+end
+
+ns.On("AUCTION_HOUSE_SHOW", function()
+  ahOpen = true
+  if shareTimer then shareTimer:Cancel(); shareTimer = nil end
+end)
+
 ns.On("AUCTION_HOUSE_CLOSED", function()
-  if not scanning then ns.ShareChanges(ns.MyName() .. "'s auction house searches") end
+  ahOpen = false
+  if next(pending) then ns.ShareLater() end
 end)
 
 ----------------------------------------------------------------------------------------------
@@ -1974,8 +2031,9 @@ end)
 -- handshaking, waiting, not in sync, needs update.
 function ns.StatusRows()
   local master = ns.Master()
-  local function Text(st, d, with, pg, hl, compatible, rx, ph)
+  local function Text(st, d, with, pg, hl, compatible, rx, ph, un)
     if not compatible then return "needs update", "808080", 5 end
+    if st == "ready" and un and d ~= master then return "has new prices to share", "ffd100", 2 end
     if st == "ready" and d ~= master and (rx or 0) > 0 then return "receiving updates", "ffd100", 2 end
     if st == "syncing" then
       return "handshaking" .. (with and (" with " .. with) or "") .. (ph and (" - " .. ph) or "")
@@ -1990,12 +2048,12 @@ function ns.StatusRows()
   local rows = {}
   local myHl = HostingCount()
   local myText, myColor, myRank = Text(ns.state, ns.Fingerprint(), ns.syncingWith, ns.syncProgress, myHl, true,
-    ns.Receiving(), ns.syncPhase)
+    ns.Receiving(), ns.syncPhase, ns.Unshared())
   rows[#rows + 1] = { name = ns.MyName(), version = ns.VERSION, text = myText, color = myColor, rank = myRank,
     lastSync = ns.LastSync(), newest = newestTs > 0 and newestTs or nil, host = myHl > 0, me = true }
   for _, peer in pairs(ns.peers) do
     if ns.IsPeerOnline(peer) and not peer.otherRealm then
-      local t, c, rank = Text(peer.st, peer.d, peer.w, peer.pg, peer.hl, Compatible(peer), peer.rx, peer.ph)
+      local t, c, rank = Text(peer.st, peer.d, peer.w, peer.pg, peer.hl, Compatible(peer), peer.rx, peer.ph, peer.un)
       rows[#rows + 1] = { name = peer.name, version = peer.version, text = t, color = c, rank = rank,
         lastSync = peer.ls, newest = peer.nt, host = (peer.hl or 0) > 0 }
     end

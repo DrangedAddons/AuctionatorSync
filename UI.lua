@@ -28,6 +28,7 @@ end
 --   in sync           holds the master list (the fingerprint most ready players have)
 --   handshaking with  getting the master list right now
 --   waiting to sync   online, handshake not started yet
+--   has new prices    searched at the auction house; shared shortly after they close it
 --   not in sync yet   different prices (a fresh scan going out, or about to re-sync)
 --   needs update      an older AuctionatorSync that can't sync with this one
 
@@ -422,6 +423,7 @@ local function Build()
     GameTooltip:AddLine("|T" .. CROWN .. ":0|t hosting: serving a handshake right now. Anyone in sync can host.", 1, 1, 1, true)
     GameTooltip:AddLine("|cff33ff99in sync|r: holds the master list (the price list most players have).", 1, 1, 1, true)
     GameTooltip:AddLine("|cffffd100handshaking / waiting to sync|r: getting the master list.", 1, 1, 1, true)
+    GameTooltip:AddLine("|cffffd100has new prices to share|r: searched at the auction house; they go out to everyone shortly after it's closed.", 1, 1, 1, true)
     GameTooltip:AddLine("|cffff5555not in sync yet|r: different prices for now (a fresh scan going out, or re-syncing within 2 minutes).", 1, 1, 1, true)
     GameTooltip:AddLine("|cff808080needs update|r: an older AuctionatorSync that can't sync with this one.", 1, 1, 1, true)
     GameTooltip:Show()

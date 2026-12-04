@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.9
+- **Fixed players flipping between "in sync" and "not in sync yet" while someone shops.** A player searching at the auction house (or mid-scan) holds prices nobody else has yet. Their list used to become the master list straight away, so everyone else turned red until they closed the auction house, and again with every search. That player now shows as "has new prices to share" (yellow) and everyone else stays in sync. Once the prices are shared, everyone picks them up and is in sync again.
+- The 2-minute self-repair no longer starts full syncs with someone who's still shopping. Before, a long auction house visit or scan could set off a re-sync from every player online at once.
+- Prices from searches go out 15 seconds after you close the auction house, and at least a minute after your last share. Opening it again in the meantime holds them until the next close, so quickly opening and closing it sends one share instead of many. Scans still share as soon as they finish. Nothing is lost: every search's prices are in the share.
+- Players on older versions still flip everyone to "not in sync yet" while they shop, until they update.
+
 ## 1.5.8
 - Fixed "error in CHAT_MSG_SYSTEM: invalid key to 'next'" in chat. When a player you were syncing from went offline mid-sync, moving their part of the sync to another player could break the loop doing it, leaving that part unmoved. The same could happen in the check that runs every 30 seconds for players who went offline, and in the check for stalled players.
 - Errors like that now go to the sync log in the Sync Monitor instead of chat. The sync already recovers on its own, so they don't need your attention.
