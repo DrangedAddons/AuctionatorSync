@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.6.0
+Syncing takes about half the data, finishes sooner and is more accurate. The full gain comes once everyone you sync with is on 1.6.0; it still syncs with older versions in the meantime.
+
+- **Fixed players showing as "in sync" with different prices.** The check that compares two price lists could miss small changes that cancelled each other out, like one item going up a copper and another going down a copper. Those differences stayed until one of the items was seen again. The new check catches them.
+- **Fixed prices you see during a sync being overwritten.** Searching the auction house while a sync was running could put the older price back, for you and everyone else. The newest price now always wins.
+- **Boss fights no longer break syncing.** The game blocks addon messages during boss fights. Everyone used to be marked offline, syncs failed and shared prices could get lost. Syncing now pauses and carries on where it left off, and players who go quiet in an instance show as "no messages (in an instance)".
+- Price messages are about half the size, so scans, logins and first syncs finish sooner.
+- Logging in when nothing changed no longer runs a sync at all.
+- When two lists do differ, players now work out exactly which prices, and send only those. This also finds older prices a quick login sync can't see, within seconds instead of minutes.
+- When one player's list differs from the group's, only that player re-syncs, instead of everyone re-syncing with them.
+- Players waiting for someone to sync with no longer call out to everyone every 10 seconds, which also filled the log with "came online".
+- Players outside instances are picked first to sync from, because messages are slower inside.
+- Less work at login: reading a big price list takes about 40% less time.
+
 ## 1.5.9
 - **Fixed players flipping between "in sync" and "not in sync yet" while someone shops.** A player searching at the auction house (or mid-scan) holds prices nobody else has yet. Their list used to become the master list straight away, so everyone else turned red until they closed the auction house, and again with every search. That player now shows as "has new prices to share" (yellow) and everyone else stays in sync. Once the prices are shared, everyone picks them up and is in sync again.
 - The 2-minute self-repair no longer starts full syncs with someone who's still shopping. Before, a long auction house visit or scan could set off a re-sync from every player online at once.

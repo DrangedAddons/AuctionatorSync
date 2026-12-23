@@ -25,19 +25,31 @@
 --   HELLO {st, d, os, w, ls, nt, hl, pg}  I'm here -> everyone; answered by STATE
 --   STATE {...same}     state, fingerprint, online since, syncing with, last sync, newest price,
 --                       hosting load, handshake progress; also a heartbeat every minute
---   SUM   {b}           newcomer -> one host: my 256 section sums
---   NEED  {bk}          host -> newcomer: the sections that differ (empty = already in sync)
+--   SUM   {b, ex?}      newcomer -> one host: my 256 group sums (ex: I want an exact compare)
+--   NEED  {bk, ss?}     host -> newcomer: the groups that differ (empty = already in sync), and
+--                       our sum for each of their sections
+--   DIG   {pc, bs, ct, h}  newcomer -> host: 3 bytes per price for those sections (exact compare)
 --   DATA  {x, e, b, k?, fin?, bk?, pc?, tot?}  prices, e = {key, price, available, ts - b, ...};
 --                       k = "join" (newcomer -> host: a piece, its sections bk, piece id pc),
 --                           "reply" (host -> newcomer: the piece's merged prices, tot of them),
---                           "fwd" (host -> everyone: what a newcomer brought), nil = scan changes
+--                           "fwd" (host -> everyone: what a newcomer brought), nil = scan changes,
+--                           "bring" (newcomer -> host: the prices a DIG answer asked for in wn)
+--                       c instead of e: the same prices in columns, half the size (PackItems)
+--   Players from 1.6.0 on say cp = 2 in STATE; DIG, c and binary sums only go to them.
+--
+-- Two ways to compare. Quick (you were in sync before): only prices seen since then travel. Exact
+-- (first sync, or the quick one left a difference): 3 bytes per price in the sections that
+-- differ, then just the prices that really do, both ways.
 local _, ns = ...
 
 local BATCH = 500           -- prices per DATA message (smaller = finer progress in the log)
 local HELLO_WAIT = 5        -- seconds to collect answers to a HELLO
 local JOIN_TIMEOUT = 180    -- an incoming transfer with no chunk from its sender this long is dropped
 local HEARTBEAT = 60        -- seconds between STATE heartbeats
-local HEAL_AFTER = 120      -- seconds out of sync with the host before re-syncing
+local HEAL_FIRST = 40       -- out of sync this long: the smaller group re-syncs with the bigger one...
+local HEAL_AFTER = 120      -- ...and the bigger one with it if that didn't happen
+local VERIFY_AFTER = 10     -- a quick handshake is checked this long after; a difference: exact compare
+local HELLO_AGAIN = 30      -- while waiting for a host, say hello at most this often
 local SINCE_MARGIN = 600    -- a quick handshake re-sends prices from a little before the last sync
 local COMPARE_TIMEOUT = 45  -- after our sums have gone out: no answer (and nothing arriving) by then, try another host
 local STALL_TIMEOUT = 120   -- a handshake piece with not one chunk moving either way for this long is moved
@@ -231,17 +243,22 @@ function ns.LastChange()
 end
 
 ----------------------------------------------------------------------------------------------
--- Fingerprint: 4096 sections, each the sum (mod 2^32) of hash(item, price) for its items.
+-- Fingerprint: 4096 sections, each the sum (mod 2^32) of Mix(hash(item, price)) for its items.
+-- Players before 1.6.0 sum the plain hash. That one is linear in the price's digits, so changes
+-- cancel out: one item a copper up and another a copper down gave the same fingerprint 40% of
+-- the time, and both players showed as in sync with different prices. Both are kept: the old one
+-- is only used while someone on an older version is online (ns.PrintOf).
 -- The compare sends 256 group sums (16 sections each) first; see SUM / NEED.
 
 -- sectionKeys[s] = { [text key] = Auctionator's key }: which prices are in each section, kept as
 -- prices change, so sending a few sections never walks the whole list.
 local sections, sectionKeys, itemCount = {}, {}, 0
 local fpTotal = 0 -- the sum of every section (mod 2^32), kept as they change: ns.Fingerprint is hot
+local oldSections, oldTotal = {}, 0 -- the same with the plain hash
 local newestTs = 0 -- when the newest price in this list was seen (shared as nt)
 function ns.NewestPrice() return newestTs end
 for i = 0, SECTIONS - 1 do
-  sections[i] = 0
+  sections[i], oldSections[i] = 0, 0
   sectionKeys[i] = {}
 end
 local rebuilding     -- the fingerprint rebuild in progress (several frames), or nil
@@ -250,29 +267,54 @@ local rebuilding     -- the fingerprint rebuild in progress (several frames), or
 local incomplete = false
 local inRebuild = false -- the rebuild itself is calling Track
 
-local function Hash(s)
-  local h = 5381
-  for i = 1, #s do h = (h * 33 + s:byte(i)) % TWO32 end
+-- h * 33 + byte for each byte, mod 2^32. Four at a time: that still fits a double exactly.
+-- h: carry on from an earlier hash, so key .. ":" .. price needn't hash the key again.
+local byte = string.byte
+local function Hash(s, h)
+  h = h or 5381
+  local n = #s
+  local i = 1
+  while i + 3 <= n do
+    local a, b, c, d = byte(s, i, i + 3)
+    h = (h * 1185921 + a * 35937 + b * 1089 + c * 33 + d) % TWO32
+    i = i + 4
+  end
+  while i <= n do
+    h = (h * 33 + byte(s, i)) % TWO32
+    i = i + 1
+  end
   return h
 end
 
-local function SectionOf(key) return Hash(key) % SECTIONS end
+-- Squares of its two halves make it non-linear (every step fits a double exactly).
+local function Mix(h)
+  local lo = h % 65536
+  local hi = (h - lo) / 65536
+  return (lo * lo * 40503 + hi * hi * 30011 + lo * hi * 20011 + h) % TWO32
+end
 
 ns.dataVersion = 0 -- bumped on every price / seen-time change (the Price List rebuilds on it)
 
 -- orig: the key as Auctionator stores it (key is its text form)
 local function Track(key, oldPrice, newPrice, orig)
   if rebuilding and not inRebuild then rebuilding.dirty = true end -- a price moved under the rebuild
-  local s = SectionOf(key)
+  local base = Hash(key)
+  local s = base % SECTIONS
   if oldPrice and oldPrice > 0 then
-    local h = Hash(key .. ":" .. oldPrice)
+    local h = Hash(":" .. oldPrice, base)
+    oldSections[s] = (oldSections[s] - h) % TWO32
+    oldTotal = (oldTotal - h) % TWO32
+    h = Mix(h)
     sections[s] = (sections[s] - h) % TWO32
     fpTotal = (fpTotal - h) % TWO32
     itemCount = itemCount - 1
     if not (newPrice and newPrice > 0) then sectionKeys[s][key] = nil end
   end
   if newPrice and newPrice > 0 then
-    local h = Hash(key .. ":" .. newPrice)
+    local h = Hash(":" .. newPrice, base)
+    oldSections[s] = (oldSections[s] + h) % TWO32
+    oldTotal = (oldTotal + h) % TWO32
+    h = Mix(h)
     sections[s] = (sections[s] + h) % TWO32
     fpTotal = (fpTotal + h) % TWO32
     itemCount = itemCount + 1
@@ -281,15 +323,31 @@ local function Track(key, oldPrice, newPrice, orig)
 end
 
 -- The 256 group sums (section s counts toward group s % 256), as sent in SUM.
-local function GroupSums()
+local function GroupSums(from)
   local b = {}
   for g = 0, GROUPS - 1 do b[g + 1] = 0 end
   for i = 0, SECTIONS - 1 do
     local g = i % GROUPS + 1
-    b[g] = (b[g] + sections[i]) % TWO32
+    b[g] = (b[g] + from[i]) % TWO32
   end
   return b
 end
+
+-- Sums and digests to 1.6.0+ players: 3 bytes each, in one string.
+local TWO24 = 16777216
+local function Pack24(list)
+  local out = {}
+  for i, v in ipairs(list) do
+    v = v % TWO24
+    out[i] = string.char(floor(v / 65536), floor(v / 256) % 256, v % 256)
+  end
+  return table.concat(out)
+end
+local function At24(s, i)
+  local a, b, c = byte(s, i * 3 - 2, i * 3)
+  return c and a * 65536 + b * 256 + c
+end
+local function Digest(key, price) return Mix(Hash(":" .. price, Hash(key))) % TWO24 end
 
 -- The sections of group g: g, g + 256, g + 512, ...
 local function GroupSections(g)
@@ -334,16 +392,25 @@ local function UnpackSections(packed)
   return set, n
 end
 
+-- Which fingerprint counts right now: the exact one, unless an older version is online.
+local function Exact() return ns.EveryoneCan(2) end
+
 function ns.Fingerprint()
-  return string.format("%08x-%d", fpTotal, itemCount)
+  return string.format("%08x-%d", Exact() and fpTotal or oldTotal, itemCount)
+end
+
+-- Another player's, of the same kind.
+function ns.PrintOf(peer)
+  if Exact() then return peer.d2 end
+  return peer.d
 end
 
 local function ResetFingerprint()
   for i = 0, SECTIONS - 1 do
-    sections[i] = 0
+    sections[i], oldSections[i] = 0, 0
     wipe(sectionKeys[i])
   end
-  itemCount, fpTotal = 0, 0
+  itemCount, fpTotal, oldTotal = 0, 0, 0
 end
 
 ----------------------------------------------------------------------------------------------
@@ -543,7 +610,7 @@ end
 
 -- Newest wins. Same time, different price (rare): the lower price wins, the same on every
 -- player, so everyone ends up with the same list. force = the host's merged value (a handshake
--- reply), taken as-is.
+-- reply), taken as-is, unless we've seen the price ourselves since force (when we sent ours).
 -- Returns "changed" (written), "same" (only our timestamp moved) or nil (ours kept).
 local function Apply(r, key, price, available, ts, force)
   local db = DB()
@@ -559,7 +626,7 @@ local function Apply(r, key, price, available, ts, force)
   if not entry then entry = { l = {}, h = {}, a = {}, m = 0 } end
 
   local mine = SeenAt(r, key, entry)
-  if not force then
+  if not force or mine >= force then
     if ts < mine then return nil end
     if ts == mine and (entry.m or 0) > 0 and price >= entry.m then return nil end
   end
@@ -630,6 +697,81 @@ end
 ----------------------------------------------------------------------------------------------
 -- Sending prices
 
+-- Prices i..last of a list in columns: item IDs (as steps from the one before), suffix gear as
+-- item and suffix, any other key as text, then every price, amount and time. Sorted, with like
+-- next to like, it compresses to about half the plain list.
+local function PackItems(list, i, last, base)
+  local num, gr, other = {}, {}, {}
+  for j = i, last do
+    local it = list[j]
+    local id, text = tonumber(it[1]), tostring(it[1])
+    if id and tostring(id) == text then
+      num[#num + 1] = { id, 0, it }
+    else
+      local item, suffix = text:match("^gr:([1-9]%d*):([1-9]%d*)$")
+      if item then
+        gr[#gr + 1] = { tonumber(item), tonumber(suffix), it }
+      else
+        other[#other + 1] = it
+      end
+    end
+  end
+  local function ByID(a, b)
+    if a[1] ~= b[1] then return a[1] < b[1] end
+    return a[2] < b[2]
+  end
+  table.sort(num, ByID)
+  table.sort(gr, ByID)
+  local c = { {}, {}, {}, {}, {}, {}, {} }
+  local n = 0
+  local function Add(it)
+    n = n + 1
+    c[5][n], c[6][n], c[7][n] = it[2], it[3] or 0, it[4] - base
+  end
+  local prev = 0
+  for k, v in ipairs(num) do
+    c[1][k], prev = v[1] - prev, v[1]
+    Add(v[3])
+  end
+  prev = 0
+  for k, v in ipairs(gr) do
+    c[2][k], prev = v[1] - prev, v[1]
+    c[3][k] = v[2]
+    Add(v[3])
+  end
+  for k, it in ipairs(other) do
+    c[4][k] = it[1]
+    Add(it)
+  end
+  return c
+end
+
+-- Back to the plain { key, price, amount, time, ... } every reader uses; nil if it's malformed.
+local function UnpackItems(c)
+  for k = 1, 7 do
+    if type(c[k]) ~= "table" then return nil end
+  end
+  local e, n = {}, 0
+  local function Add(key)
+    n = n + 1
+    local at = n * 4
+    e[at - 3], e[at - 2], e[at - 1], e[at] = key, c[5][n], c[6][n], c[7][n]
+  end
+  local id = 0
+  for _, step in ipairs(c[1]) do
+    id = id + step
+    Add(tostring(id))
+  end
+  id = 0
+  for k, step in ipairs(c[2]) do
+    id = id + step
+    Add("gr:" .. id .. ":" .. tostring(c[3][k]))
+  end
+  for _, key in ipairs(c[4]) do Add(key) end
+  if #c[5] ~= n or #c[6] ~= n or #c[7] ~= n then return nil end
+  return e
+end
+
 local transferCounter = 0
 
 -- One transfer of BATCH-sized DATA messages, the last marked fin. target = nil -> everyone.
@@ -642,8 +784,9 @@ ns.KIND_WORDS = KIND_WORDS
 -- Transfers we're sending right now (for the Sync Monitor): { to, kind, tot, sent, started }
 ns.outgoing = {}
 
--- onDone(out): once the last batch has gone out (not when cancelled).
-function ns.SendEntries(target, list, prio, k, extra, onDone)
+-- onDone(out): once the last batch has gone out (not when cancelled). final: fields for the last
+-- batch only.
+function ns.SendEntries(target, list, prio, k, extra, onDone, final)
   local realm = ns.RealmKey()
   transferCounter = transferCounter + 1
   local x = transferCounter
@@ -656,7 +799,14 @@ function ns.SendEntries(target, list, prio, k, extra, onDone)
   if n > 0 then
     ns.outgoing[out] = true
     -- forget it if the throttle never reports the last batch (e.g. a disconnect)
-    C_Timer.After(900, function() ns.outgoing[out] = nil end)
+    local function Forget()
+      if ns.Now() - math.max(out.moved or out.started, ns.resumedAt) >= 900 then
+        ns.outgoing[out] = nil
+      elseif ns.outgoing[out] then
+        C_Timer.After(300, Forget)
+      end
+    end
+    C_Timer.After(900, Forget)
   end
 
   -- One batch at a time: the next is only queued once this one has actually gone out, so a
@@ -670,29 +820,31 @@ function ns.SendEntries(target, list, prio, k, extra, onDone)
     local base = math.huge
     for j = i, last do base = math.min(base, list[j][4]) end
     if base == math.huge then base = 0 end
-    local e = {}
-    for j = i, last do
-      local it = list[j]
-      e[#e + 1] = tonumber(it[1]) or it[1] -- plain item IDs as numbers: smaller than text
-      e[#e + 1] = it[2]
-      e[#e + 1] = it[3] or 0
-      e[#e + 1] = it[4] - base
+    local msg = { t = "DATA", r = realm, x = x, b = base, fin = (last >= n) or nil, k = k, tot = n }
+    if ns.TargetCan(target, 2) then
+      msg.c = PackItems(list, i, last, base)
+    else
+      local e = {}
+      for j = i, last do
+        local it = list[j]
+        e[#e + 1] = tonumber(it[1]) or it[1] -- plain item IDs as numbers: smaller than text
+        e[#e + 1] = it[2]
+        e[#e + 1] = it[3] or 0
+        e[#e + 1] = it[4] - base
+      end
+      msg.e = e
     end
-    local msg = { t = "DATA", r = realm, x = x, e = e, b = base, fin = (last >= n) or nil, k = k, tot = n }
     for field, value in pairs(extra or {}) do msg[field] = value end
+    if msg.fin then
+      for field, value in pairs(final or {}) do msg[field] = value end
+    end
     local function onSent(ok)
       if out.cancelled then return end
       if ok == false then
-        -- the game refused a chunk: the receiver can't rebuild this batch, so send it again
-        out.retries = (out.retries or 0) + 1
-        if out.retries <= 3 then
-          C_Timer.After(2 * out.retries, function() SendBatch(i) end)
-          return
-        end
+        -- Comm.lua already sent every refused chunk again several times
         ns.Log("%s: a batch to %s kept failing; skipped (the next compare picks those prices up)", label, out.to)
       end
-      out.retries = 0
-      out.sent = math.max(out.sent, last)
+      out.sent, out.moved = math.max(out.sent, last), ns.Now()
       if batches > 1 and n > 0 then
         ns.Detail("%s: sent %s / %s (%s, %d%%)", label, ns.Num(last), ns.Plural(n, "price"), what, floor(last / n * 100))
       end
@@ -789,7 +941,8 @@ local stateTimer
 local function StateMsg(t)
   -- while the fingerprint is still being rebuilt it isn't ours yet: nobody should pick us as a host
   local st = ((rebuilding or incomplete) and ns.state == "ready") and "waiting" or ns.state
-  return { t = t or "STATE", r = ns.RealmKey(), st = st, d = ns.Fingerprint(), os = ns.onlineSince,
+  return { t = t or "STATE", r = ns.RealmKey(), st = st, d = string.format("%08x-%d", oldTotal, itemCount),
+    d2 = string.format("%08x-%d", fpTotal, itemCount), os = ns.onlineSince,
     w = ns.syncingWith, ls = ns.LastSync(), nt = newestTs, hl = HostingCount(), pg = ns.syncProgress,
     rx = ns.Receiving and ns.Receiving() or 0, ph = ns.state == "syncing" and ns.syncPhase or nil,
     hs = ns.state == "syncing" and ns.syncStep or nil, hd = ns.state == "syncing" and ns.syncDone or nil,
@@ -799,6 +952,8 @@ local function StateMsg(t)
     tg = ns.MyTarget and ns.MyTarget() or nil, rp = ns.ReceiveProgress and ns.ReceiveProgress() or nil,
     sp = ns.SendProgress and ns.SendProgress() or nil,
     un = ns.Unshared() and 1 or nil, -- prices not shared yet (at the auction house): not the master list yet
+    cp = 2, -- what we can read (Comm.lua)
+    ii = IsInInstance and IsInInstance() and 1 or nil, -- slower to send there, and boss fights block messages
     nh = 1 } -- nh: keeps a neutral auction house list (1.4.0+), so it can answer NREQ
 end
 
@@ -856,7 +1011,7 @@ function ns.Master()
     end
     for _, peer in pairs(ns.peers) do
       if ns.IsPeerOnline(peer) and Compatible(peer) and peer.st == "ready" and (withUnshared or not peer.un) then
-        Vote(peer.d, peer.nt)
+        Vote(ns.PrintOf(peer), peer.nt)
       end
     end
   end
@@ -913,7 +1068,7 @@ end
 local function Hosts(master, exclude)
   local list = {}
   for _, peer in pairs(ns.peers) do
-    if ns.IsPeerOnline(peer) and Compatible(peer) and peer.st == "ready" and peer.d == master
+    if ns.IsPeerOnline(peer) and Compatible(peer) and peer.st == "ready" and ns.PrintOf(peer) == master
       and not (exclude and exclude[peer]) and not IsBenched(peer) then
       peer.pick = math.random()
       list[#list + 1] = peer
@@ -922,6 +1077,7 @@ local function Hosts(master, exclude)
   table.sort(list, function(a, b)
     local la, lb = a.hl or 0, b.hl or 0
     if la ~= lb then return la < lb end
+    if a.ii ~= b.ii then return not a.ii end -- messages out of an instance are limited to 1 a second
     return a.pick < b.pick
   end)
   return list
@@ -1145,7 +1301,19 @@ local function FinishJoin(verbose, changed, via)
   end
 end
 
+-- Our list already is the master list: in sync, nothing to send.
+local function AlreadyInSync(verbose)
+  local r = Realm()
+  retryStep, incomplete = 0, false
+  if r then r.lastCatchUp = ns.Now() end
+  MarkSynced()
+  if ns.state ~= "ready" then ns.Log("%s is in sync (nothing changed)", ns.MyName()) end
+  SetState("ready")
+  Say(verbose, "Up to date.")
+end
+
 local RetrySoon -- forward declaration (needs StartHandshake)
+local VerifySoon -- forward declaration (needs StartHandshake)
 
 local function GiveUp(why)
   local verbose = join and join.verbose
@@ -1201,7 +1369,39 @@ local function KickPiece(piece, why, bench)
   if not next(busy) then GiveUp(string.format("%s %s", old.name, why)) end
 end
 
+-- Exact compare: 3 bytes for each of our prices in the piece's sections, section by section
+-- (ct = how many in each, in section order). The host answers with its prices that aren't among
+-- them, plus the ones of ours it doesn't have (wn), which we then send (DATA k = "bring").
+local function SendDigests(piece)
+  local r, db = Realm(), DB()
+  local data = db and db.db or {}
+  local secs = {}
+  for _, s in ipairs(piece.list) do secs[#secs + 1] = s end
+  table.sort(secs)
+  local counts, digests = {}, {}
+  for i, s in ipairs(secs) do
+    local before = #digests
+    for key, orig in pairs(sectionKeys[s] or {}) do
+      local entry = data[orig]
+      if type(entry) == "table" and (entry.m or 0) > 0 then digests[#digests + 1] = Digest(key, entry.m) end
+    end
+    counts[i] = #digests - before
+  end
+  local up = { tot = #digests, sent = 0 }
+  piece.exact, piece.up = true, up
+  piece.started, piece.lastProgress = ns.Now(), ns.Now()
+  ns.Send(ns.ReplyTarget(piece.host), { t = "DIG", r = ns.RealmKey(), pc = piece.id, bs = PackSections(secs), ct = counts,
+    h = Pack24(digests) }, "BULK", nil, function()
+      if up.cancelled or not join or join.pieces[piece.id] ~= piece then return end
+      up.sent = up.tot
+      piece.lastProgress = ns.Now()
+      UpdateProgress()
+    end)
+  UpdateProgress()
+end
+
 SendPiece = function(piece)
+  if join.exact and ns.CanDo(piece.host, 2) then return SendDigests(piece) end
   local items = ItemsIn(piece.set)
   local all = #items
   if join.since then
@@ -1216,6 +1416,7 @@ SendPiece = function(piece)
   ns.Detail("%s sends %s %s from %d sections to merge%s", ns.MyName(), piece.host.name,
     ns.Plural(#items, "price"), #piece.list,
     join.since and string.format(" (only those seen since %s; %s in those sections)", date("%H:%M", join.since), ns.Num(all)) or "")
+  piece.sentAt = ns.Now()
   piece.up = ns.SendEntries(ns.ReplyTarget(piece.host), items, "BULK", "join",
     { bs = PackSections(piece.list), pc = piece.id, sn = join.since })
   piece.started, piece.lastProgress = ns.Now(), ns.Now()
@@ -1235,7 +1436,9 @@ NextPiece = function(host)
     local via = {}
     for n in pairs(names) do via[#via + 1] = n end
     table.sort(via)
+    local quick = join.since ~= nil
     FinishJoin(join.verbose, join.changed, table.concat(via, ", "))
+    if quick then VerifySoon() end
     return
   end
   local set = {}
@@ -1291,20 +1494,21 @@ local function StartHandshake(verbose, probe, full)
     if join.timer then join.timer:Cancel() end
   end
   local r = Realm()
-  local last = r and r.lastCatchUp or 0
+  local last = r and not incomplete and r.lastCatchUp or 0
   local since = (not full and last > 0) and (last - SINCE_MARGIN) or nil
   join = { verbose = verbose, probe = probe, pieces = {}, queue = {}, bad = {}, changed = 0, nextId = 0,
-    target = ns.Master(), since = since, full = full, started = ns.Now() }
+    target = ns.Master(), since = since, full = full, started = ns.Now(), exact = since == nil }
   SetState("syncing", probe.name)
   ns.syncProgress = 0
   ns.Log("%s is syncing with %s%s", ns.MyName(), probe.name, since and "" or " (full)")
-  local b = GroupSums()
+  -- (3 bytes of each, or in full for an older version, which only knows the plain hash)
+  local b = ns.CanDo(probe, 2) and Pack24(GroupSums(sections)) or GroupSums(oldSections)
   ns.syncPhase = "comparing - waiting for " .. probe.name
   ns.syncStep, ns.syncDone, ns.syncTotal = "comparing", nil, nil
   local mine = join
   -- the answer is timed from when our sums have actually gone out (the throttle can hold them)
-  ns.Send(ns.ReplyTarget(probe), { t = "SUM", r = ns.RealmKey(), b = b }, "ALERT", nil, function()
-    if join ~= mine then return end
+  ns.Send(ns.ReplyTarget(probe), { t = "SUM", r = ns.RealmKey(), b = b, ex = mine.exact and 1 or nil }, "ALERT", nil, function(ok)
+    if join ~= mine or ok == false then return end
     mine.sumsSent = ns.Now()
     ns.Detail("%s sent its section sums to %s; waiting for the comparison", ns.MyName(), probe.name)
   end)
@@ -1316,9 +1520,9 @@ end
 -- 3 minutes whatever happens. Checked by the watchdog.
 local function CompareStalled(mine, now)
   if mine.total then return false end
-  if now - mine.started > 180 then return true end
+  if now - math.max(mine.started, ns.resumedAt) > 180 then return true end
   if not mine.sumsSent then return false end
-  local heard = math.max(mine.sumsSent, ns.HeardFrom(mine.probe, true))
+  local heard = math.max(mine.sumsSent, ns.HeardFrom(mine.probe, true), ns.resumedAt)
   return now - heard > COMPARE_TIMEOUT
 end
 
@@ -1328,7 +1532,7 @@ CompareTimedOut = function(mine)
   local probe = mine.probe
   if mine.timer then mine.timer:Cancel(); mine.timer = nil end
   mine.bad[probe] = true
-  Bench(probe, "no answer to the compare")
+  if not probe.gone then Bench(probe, "no answer to the compare") end
   local hosts = Hosts(ns.Master(), mine.bad)
   if hosts[1] then
     ns.Log("%s didn't answer; comparing with %s instead", probe.name, hosts[1].name)
@@ -1352,9 +1556,20 @@ RetrySoon = function()
   C_Timer.After(wait, function()
     retryPending = false
     if join or ns.state ~= "ready" then return end
-    if ns.IsScanning() or rebuilding then RetrySoon() return end
+    if ns.IsScanning() or rebuilding or ns.Paused() then
+      retryStep = retryStep - 1 -- not a failure: don't wait longer next time
+      RetrySoon()
+      return
+    end
     local master = ns.Master()
-    if not incomplete and (not master or master == ns.Fingerprint()) then return end
+    if master == ns.Fingerprint() then return AlreadyInSync() end
+    if not master and incomplete then
+      -- nobody has a finished list to sync with: ours is as good as any. Others may be waiting
+      -- for it.
+      incomplete = false
+      ns.AnnounceState()
+    end
+    if not incomplete and not master then return end
     local hosts = master and Hosts(master) or {}
     if hosts[1] then
       ns.Log("%s retries syncing with %s", ns.MyName(), hosts[1].name)
@@ -1364,6 +1579,24 @@ RetrySoon = function()
     end
   end)
 end
+
+-- After a quick handshake: it can't see a price seen before our last sync that reached the others
+-- after it. If a difference is left, compare exactly.
+VerifySoon = function(tries)
+  C_Timer.After(VERIFY_AFTER, function()
+    if join or ns.state ~= "ready" or retryPending or rebuilding or ns.Unshared() then return end
+    local master = ns.Master()
+    if not master or master == ns.Fingerprint() then return end
+    if ns.Paused() or ns.Receiving() > 0 then
+      if (tries or 0) < 6 then VerifySoon((tries or 0) + 1) end
+      return
+    end
+    local hosts = Hosts(master)
+    if hosts[1] then StartHandshake(false, hosts[1], true) end
+  end)
+end
+
+local lastHello = -math.huge
 
 -- Login / Sync now: find who's online, then handshake.
 function ns.CatchUp(verbose)
@@ -1392,11 +1625,17 @@ function ns.CatchUp(verbose)
   end
   if verbose then ns.ShareChanges(ns.MyName() .. "'s auction house searches") end
   if ns.state ~= "ready" then SetState("waiting") end
-  ns.JoinChannel()
-  local routes = ns.Broadcast(StateMsg("HELLO"), "ALERT", true)
-  ns.Detail("looking for players with AuctionatorSync (%s)", routes ~= "" and routes or "no routes")
-  if verbose then ns.Print("Syncing...") end
-  C_Timer.After(HELLO_WAIT, function()
+  -- everyone answers a hello, and tells us by themselves when their state changes: while waiting
+  -- for a host, looking again at what we know is enough
+  local hello = verbose or GetTime() - lastHello >= HELLO_AGAIN
+  if hello then
+    lastHello = GetTime()
+    ns.JoinChannel()
+    local routes = ns.Broadcast(StateMsg("HELLO"), "ALERT", true)
+    ns.Detail("looking for players with AuctionatorSync (%s)", routes ~= "" and routes or "no routes")
+    if verbose then ns.Print("Syncing...") end
+  end
+  C_Timer.After(hello and HELLO_WAIT or 0, function()
     if join then return end
     local answered = {}
     for _, peer in pairs(ns.peers) do
@@ -1415,7 +1654,11 @@ function ns.CatchUp(verbose)
 
     local hosts = Hosts(ns.Master())
     if hosts[1] then
-      StartHandshake(verbose, hosts[1])
+      if Exact() and ns.PrintOf(hosts[1]) == ns.Fingerprint() then
+        AlreadyInSync(verbose)
+      else
+        StartHandshake(verbose, hosts[1])
+      end
       return
     end
     -- Nobody is ready yet (alone, or everyone just logged in): the one online longest starts
@@ -1443,7 +1686,7 @@ function ns.CatchUp(verbose)
       RetrySoon()
     else
       ns.Detail("%s is starting the master list; handshaking with them when they're ready", first.name)
-      C_Timer.After(HELLO_WAIT, function() if not join and ns.state ~= "ready" then ns.CatchUp(verbose) end end)
+      C_Timer.After(3, function() if not join and ns.state ~= "ready" then ns.CatchUp(false) end end)
     end
   end)
 end
@@ -1452,21 +1695,24 @@ end
 -- Messages
 
 local function NoteState(peer, msg, isHello)
-  local was, wasD, wasOffline, wasHl = peer.st, peer.d, peer.lastHeard == nil, peer.hl or 0
-  peer.st, peer.d, peer.os, peer.w = msg.st, msg.d, tonumber(msg.os), msg.w
+  local was, wasD, wasOffline, wasHl = peer.st, ns.PrintOf(peer), peer.lastHeard == nil, peer.hl or 0
+  peer.st, peer.d, peer.d2, peer.os, peer.w = msg.st, msg.d, msg.d2, tonumber(msg.os), msg.w
   peer.ls, peer.nt, peer.hl, peer.pg = tonumber(msg.ls), tonumber(msg.nt), tonumber(msg.hl) or 0, tonumber(msg.pg)
   peer.rx = tonumber(msg.rx) or 0
   peer.hc, peer.tg, peer.rp, peer.sp = tonumber(msg.hc), msg.tg, tonumber(msg.rp), tonumber(msg.sp)
   peer.ph = msg.ph
   peer.nh = msg.nh and true or nil
   peer.un = msg.un and true or nil
+  peer.cp, peer.ii = tonumber(msg.cp), msg.ii and true or nil
   peer.hs, peer.hd, peer.ht = msg.hs, tonumber(msg.hd), tonumber(msg.ht)
   peer.ra, peer.rt, peer.sa, peer.st2 = tonumber(msg.ra), tonumber(msg.rt), tonumber(msg.sa), tonumber(msg.st2)
   peer.lastHeard = ns.Now()
-  if isHello or wasOffline then
+  -- (a player waiting for a host says hello again and again)
+  if wasOffline or (isHello and ns.Now() - (peer.helloAt or 0) > 60) then
     peer.inSync = nil
     ns.Log("%s came online (v%s)", peer.name, tostring(peer.version))
   end
+  if isHello then peer.helloAt = ns.Now() end
   if msg.st == "syncing" and was ~= "syncing" and msg.w then
     ns.Log("%s is syncing with %s", peer.name, msg.w)
   end
@@ -1476,9 +1722,9 @@ local function NoteState(peer, msg, isHello)
   -- Logged when they become in sync (or drift out of it), not on every fingerprint change: a
   -- host merging someone's handshake changes its fingerprint every few seconds while staying in
   -- sync, and each of those used to log "is in sync" again.
-  if msg.st == "ready" and (was ~= "ready" or wasD ~= msg.d) then
+  if msg.st == "ready" and (was ~= "ready" or wasD ~= ns.PrintOf(peer)) then
     local master = ns.Master()
-    local inSync = master ~= nil and msg.d == master
+    local inSync = master ~= nil and ns.PrintOf(peer) == master
     if inSync and not peer.inSync then
       ns.Log("%s is in sync", peer.name)
     elseif not inSync and peer.inSync ~= false then
@@ -1540,6 +1786,32 @@ local function CheckOwnVersion(msg)
   end
 end
 
+-- Hosting: what a newcomer brought goes on to everyone else, at the lowest priority.
+local function ShareBrought(peer, brought)
+  if #brought == 0 then return end
+  local others = 0
+  for _, p in pairs(ns.peers) do
+    if p ~= peer and ns.IsPeerOnline(p) and Compatible(p) then others = others + 1 end
+  end
+  if others == 0 then return end
+  ns.Detail("master list ready: sharing the %s from %s with %s", ns.Plural(#brought, "new price"),
+    peer.name, ns.Plural(others, "other player"))
+  ns.SendEntries(nil, brought, "BULK", "fwd")
+end
+
+-- Exact compare: our prices the host asked for. One it has since replaced with a newer price
+-- of its own no longer matches, and stays home.
+local function Wanted(piece, digests)
+  local list = {}
+  if type(digests) ~= "string" or #digests == 0 then return list end
+  local want = {}
+  for i = 1, floor(#digests / 3) do want[At24(digests, i)] = true end
+  for _, it in ipairs(ItemsIn(piece.set)) do
+    if want[Digest(it[1], it[2])] then list[#list + 1] = it end
+  end
+  return list
+end
+
 function ns.OnMessage(msg, peer)
   CheckOwnVersion(msg) -- anyone with the addon counts, whatever their realm or faction
   local r = Realm()
@@ -1562,6 +1834,7 @@ function ns.OnMessage(msg, peer)
     return
   end
   local peerKey = ns.ShortName(peer.name)
+  if type(msg.c) == "table" and not msg.e then msg.e = UnpackItems(msg.c) end
 
   -- the neutral auction house list (Neutral.lua): its own messages, never mixed with this list
   if msg.t == "NDATA" or msg.t == "NREQ" then
@@ -1581,17 +1854,26 @@ function ns.OnMessage(msg, peer)
     -- Someone is comparing with us: which groups of sections differ? With only a few, add our
     -- sums for each of their 16 sections so they can tell exactly which (no extra round trip,
     -- and the answer stays a few messages long).
-    local mine, diff = GroupSums(), {}
+    local packed = type(msg.b) == "string"
+    local sums = packed and sections or oldSections
+    local mine, diff = GroupSums(sums), {}
     for g = 0, GROUPS - 1 do
-      if tonumber(type(msg.b) == "table" and msg.b[g + 1]) ~= mine[g + 1] then diff[#diff + 1] = g end
+      local theirs
+      if packed then
+        theirs = At24(msg.b, g + 1) == mine[g + 1] % TWO24
+      else
+        theirs = tonumber(type(msg.b) == "table" and msg.b[g + 1]) == mine[g + 1]
+      end
+      if not theirs then diff[#diff + 1] = g end
     end
     local need = { t = "NEED", r = ns.RealmKey(), bk = diff }
-    if #diff > 0 and #diff <= NARROW_MAX then
+    -- (an exact compare costs per section, so it's always told exactly which)
+    if #diff > 0 and (#diff <= NARROW_MAX or (packed and msg.ex)) then
       local ss = {}
       for _, g in ipairs(diff) do
-        for _, sec in ipairs(GroupSections(g)) do ss[#ss + 1] = sections[sec] end
+        for _, sec in ipairs(GroupSections(g)) do ss[#ss + 1] = sums[sec] end
       end
-      need.ss = ss
+      need.ss = packed and Pack24(ss) or ss
     end
     ns.Detail("%s is comparing with %s: %d of %d groups differ", peer.name, ns.MyName(), #diff, GROUPS)
     ns.Send(ns.ReplyTarget(peer), need, "ALERT")
@@ -1611,6 +1893,7 @@ function ns.OnMessage(msg, peer)
         DoneHosting(tkey)
       end
     end
+    DoneHosting(peerKey .. "/dig" .. tostring(msg.pc))
     ns.Log("%s dropped %s as a host for a handshake piece; stopped sending it", peer.name, ns.MyName())
 
   elseif msg.t == "NEED" then
@@ -1623,13 +1906,18 @@ function ns.OnMessage(msg, peer)
       return
     end
     -- the differing sections: exactly, where they sent their section sums, else whole groups
-    local ss = type(msg.ss) == "table" and #msg.ss == #bk * PER_GROUP and msg.ss or nil
+    local ss
+    if type(msg.ss) == "table" and #msg.ss == #bk * PER_GROUP then
+      ss = function(i, sec) return tonumber(msg.ss[i]) == oldSections[sec] end
+    elseif type(msg.ss) == "string" and #msg.ss == #bk * PER_GROUP * 3 then
+      ss = function(i, sec) return At24(msg.ss, i) == sections[sec] % TWO24 end
+    end
     local list = {}
     for i, g in ipairs(bk) do
       g = tonumber(g)
       if g and g >= 0 and g < GROUPS then
         for k, sec in ipairs(GroupSections(g)) do
-          if not ss or tonumber(ss[(i - 1) * PER_GROUP + k]) ~= sections[sec] then list[#list + 1] = sec end
+          if not ss or not ss((i - 1) * PER_GROUP + k, sec) then list[#list + 1] = sec end
         end
       end
     end
@@ -1639,6 +1927,42 @@ function ns.OnMessage(msg, peer)
       return
     end
     StartPieces(list)
+
+  elseif msg.t == "DIG" then
+    -- Exact compare: see SendDigests.
+    if rebuilding or type(msg.h) ~= "string" or type(msg.ct) ~= "table" then return end
+    local set = UnpackSections(msg.bs)
+    local secs = {}
+    for s in pairs(set) do secs[#secs + 1] = s end
+    table.sort(secs)
+    if #secs ~= #msg.ct then return end
+    local db = DB()
+    local data = db and db.db or {}
+    local reply, wanted, at = {}, {}, 0
+    for i, s in ipairs(secs) do
+      local theirs = {}
+      for _ = 1, tonumber(msg.ct[i]) or 0 do
+        at = at + 1
+        local d = At24(msg.h, at)
+        if d then theirs[d] = true end
+      end
+      for key, orig in pairs(sectionKeys[s] or {}) do
+        local entry = data[orig]
+        if type(entry) == "table" and (entry.m or 0) > 0 then
+          local d = Digest(key, entry.m)
+          if theirs[d] then theirs[d] = nil else reply[#reply + 1] = Item(r, key, entry) end
+        end
+      end
+      for d in pairs(theirs) do wanted[#wanted + 1] = d end
+    end
+    local hkey = peerKey .. "/dig" .. tostring(msg.pc)
+    hosting[hkey] = true
+    ns.Detail("%s compares %d sections with %s: %s here they don't have, %s the other way", peer.name, #secs,
+      ns.MyName(), ns.Plural(#reply, "price"), ns.Num(#wanted))
+    replies[peerKey .. "#" .. tostring(msg.pc)] = ns.SendEntries(ns.ReplyTarget(peer), reply, "NORMAL", "reply",
+      { pc = msg.pc }, function() DoneHosting(hkey) end, { wn = Pack24(wanted) })
+    MarkSynced()
+    ns.AnnounceState()
 
   elseif msg.t == "DATA" then
     local e, base = msg.e, tonumber(msg.b) or 0
@@ -1661,7 +1985,9 @@ function ns.OnMessage(msg, peer)
     -- a reply for one of our pieces: the host's merged values are taken as they are
     local piece = tr.kind == "reply" and join and join.pieces[tonumber(msg.pc) or -1]
     if piece and piece.host ~= peer then piece = nil end -- a late answer from a host we moved away from
-    local force = piece and true or false
+    -- (an exact compare goes both ways: the newest wins, as everywhere else)
+    local force = piece and not piece.exact and (piece.sentAt or 0) or nil
+    local hosted = tr.kind == "join" or tr.kind == "bring"
     for i = 1, #e - 3, 4 do
       -- a 1.5.1 copy can still send a text suffix key: store it under Auctionator's own
       local key, price, avail = ns.CanonicalKey(e[i]), tonumber(e[i + 1]), tonumber(e[i + 2])
@@ -1669,7 +1995,7 @@ function ns.OnMessage(msg, peer)
       tr.received = tr.received + 1
       if Apply(r, key, price, avail, ts, force) == "changed" then
         tr.changed = tr.changed + 1
-        if tr.kind == "join" then tr.brought[#tr.brought + 1] = { key, price, avail or 0, ts } end
+        if hosted then tr.brought[#tr.brought + 1] = { key, price, avail or 0, ts } end
       end
       if tr.kind == "join" and price then tr.theirs[key] = price end
     end
@@ -1691,7 +2017,7 @@ function ns.OnMessage(msg, peer)
       -- dropped only if not one chunk from them arrives for JOIN_TIMEOUT (a slow transfer is fine)
       local function Check()
         if transfers[tkey] ~= tr then return end
-        local quiet = ns.Now() - math.max(tr.lastBatch or 0, ns.HeardFrom(peer))
+        local quiet = ns.Now() - math.max(tr.lastBatch or 0, ns.HeardFrom(peer), ns.resumedAt)
         if quiet < JOIN_TIMEOUT then
           tr.timer = C_Timer.NewTimer(JOIN_TIMEOUT - quiet + 1, Check)
           return
@@ -1727,29 +2053,36 @@ function ns.OnMessage(msg, peer)
       -- else once it's out, at the lowest priority.
       local brought = tr.brought
       replies[peerKey .. "#" .. tostring(tr.pc)] = ns.SendEntries(ns.ReplyTarget(peer), reply, "NORMAL", "reply",
-        { pc = tr.pc, tot = #reply }, function()
-          if #brought == 0 then return end
-          local others = 0
-          for short, p in pairs(ns.peers) do
-            if short ~= peerKey and ns.IsPeerOnline(p) and Compatible(p) then others = others + 1 end
-          end
-          if others > 0 then
-            ns.Detail("master list ready: sharing the %s from %s with %s", ns.Plural(#brought, "new price"),
-              peer.name, ns.Plural(others, "other player"))
-            ns.SendEntries(nil, brought, "BULK", "fwd")
-          end
-        end)
+        { pc = tr.pc, tot = #reply }, function() ShareBrought(peer, brought) end)
       DoneHosting(tkey)
+      MarkSynced()
+      Report(tr.changed)
+      ns.AnnounceState()
+
+    elseif tr.kind == "bring" then
+      ShareBrought(peer, tr.brought)
       MarkSynced()
       Report(tr.changed)
       ns.AnnounceState()
 
     elseif tr.kind == "reply" then
       if piece then
-        piece.done = true
         if piece.timer then piece.timer:Cancel() end
         join.changed = join.changed + tr.changed
         benchCount[peerKey] = nil -- they came through
+        local bring = piece.exact and Wanted(piece, msg.wn) or {}
+        if #bring > 0 then
+          piece.lastProgress = ns.Now()
+          piece.up = ns.SendEntries(ns.ReplyTarget(peer), bring, "NORMAL", "bring", { pc = piece.id }, function()
+            if not join or join.pieces[piece.id] ~= piece then return end
+            piece.done = true
+            UpdateProgress()
+            NextPiece(peer)
+          end)
+          UpdateProgress()
+          return
+        end
+        piece.done = true
         ns.Detail("%s received %s from %s (%d sections), %s changed", ns.MyName(), ns.Plural(tr.received, "price"),
           peer.name, #piece.list, ns.Num(tr.changed))
         UpdateProgress()
@@ -1777,11 +2110,12 @@ end
 ----------------------------------------------------------------------------------------------
 -- Heartbeat, who went offline, and the safety net
 
-local mismatchSince
+local mismatchSince, healJitter
 
 -- Watchdog: every few seconds, drop any handshake piece whose prices stopped moving, and make
 -- sure "waiting" and "handshaking" always end, even if a timer or message handler failed.
 local function Watchdog()
+  if ns.Paused() then return end -- nothing can move during a lockdown
   local now = ns.Now()
   if not join then
     if ns.state == "syncing" then
@@ -1806,7 +2140,7 @@ local function Watchdog()
     if not piece.done then
       busy = true
       local h = piece.host
-      local last = math.max(piece.lastProgress or 0, piece.started or 0, ns.HeardFrom(h, true), ns.SentTo(h))
+      local last = math.max(piece.lastProgress or 0, piece.started or 0, ns.HeardFrom(h, true), ns.SentTo(h), ns.resumedAt)
       if not ns.IsPeerOnline(h) then
         KickPiece(piece, "went offline", false)
       elseif now - last > STALL_TIMEOUT then
@@ -1833,37 +2167,76 @@ C_Timer.NewTicker(5, function()
   end
 end)
 
-C_Timer.NewTicker(30, function()
-  if not ns.store or not ns.RealmKey() or ns.state == "starting" then return end
+-- Out of step with the group: which list to sync to, and how long to wait first. The group with
+-- fewer players moves first (one exact compare instead of one per player), even when it holds the
+-- newest price and so leads: its prices reach the others through that same compare.
+local function HealTarget()
+  local mine = ns.Fingerprint()
+  local count, newest = { [mine] = 1 }, { [mine] = newestTs }
+  for _, peer in pairs(ns.peers) do
+    local d = ns.PrintOf(peer)
+    if d and ns.IsPeerOnline(peer) and Compatible(peer) and peer.st == "ready" and not peer.un then
+      count[d] = (count[d] or 0) + 1
+      newest[d] = math.max(newest[d] or 0, peer.nt or 0)
+    end
+  end
+  local function Better(a, b) -- the same pick on every player
+    if count[a] ~= count[b] then return count[a] > count[b] end
+    if newest[a] ~= newest[b] then return newest[a] > newest[b] end
+    return a < b
+  end
+  local best
+  for d in pairs(count) do
+    if d ~= mine and (not best or Better(d, best)) then best = d end
+  end
+  if not best then return nil end
+  if Better(best, mine) then return best, HEAL_FIRST end
+  local master = ns.Master()
+  if master and master ~= mine then return master, HEAL_AFTER end
+end
+
+C_Timer.NewTicker(10, function()
+  if not ns.store or not ns.RealmKey() or ns.state == "starting" or ns.Paused() then return end
   -- a copy: CancelTransfersTo can set off a lot (moving handshake pieces, retries)
   local peers = {}
   for _, peer in pairs(ns.peers) do peers[#peers + 1] = peer end
   for _, peer in ipairs(peers) do
-    if not peer.gone and peer.lastSeen and not ns.IsPeerOnline(peer) then
+    if not peer.gone and peer.lastSeen and not ns.IsPeerOnline(peer) and not ns.IsPeerAway(peer) then
       peer.gone = true
       peer.lastHeard = nil
       ns.Log("%s went offline", peer.name)
       ns.CancelTransfersTo(peer.name, "they went offline")
     end
   end
-  -- Safety net (and how two versions of the list get merged): out of step with the master list
-  -- for HEAL_AFTER seconds -> handshake with a free player who has it. The handshake also brings
-  -- this side's different prices into the master list, so nothing is lost.
-  local master = ns.Master()
-  if ns.state == "ready" and not join and not rebuilding and not retryPending and master and master ~= ns.Fingerprint()
-    and not ns.IsScanning() and not next(pending) and ns.Receiving() == 0 then
-    mismatchSince = mismatchSince or ns.Now()
-    if ns.Now() - mismatchSince >= HEAL_AFTER then
-      mismatchSince = nil
-      local hosts = Hosts(master)
-      if hosts[1] then
-        ns.Log("%s's prices have differed from the master list for %ds: re-syncing with %s",
-          ns.MyName(), HEAL_AFTER, hosts[1].name)
-        StartHandshake(false, hosts[1], true) -- full: the quick one wasn't enough
-      end
+  -- Safety net (and how two versions of the list get merged): still out of step after a while ->
+  -- compare with a free player of the other list. That brings this side's different prices over
+  -- too, so nothing is lost. Not while prices are on their way, either way.
+  local target, wait
+  if ns.state == "ready" and not join and not rebuilding and not retryPending
+    and not ns.Unshared() and ns.Receiving() == 0 and not next(ns.outgoing) then
+    target, wait = HealTarget()
+    if not target and ns.Master() == ns.Fingerprint() then
+      -- in step right now: the next login only needs what was seen after this
+      local r = Realm()
+      if r and Hosts(ns.Fingerprint())[1] then r.lastCatchUp = ns.Now() end
     end
-  else
+  end
+  if not target then
     mismatchSince = nil
+    return
+  end
+  if not mismatchSince then
+    mismatchSince = ns.Now()
+    healJitter = math.random(0, 15) -- two players out of step shouldn't both start at once
+  end
+  if ns.Now() - math.max(mismatchSince, ns.resumedAt) >= wait + healJitter then
+    local hosts = Hosts(target)
+    if hosts[1] and not hosts[1].sp then -- (still sending: what we're missing may be on its way)
+      ns.Log("%s's prices have differed from %s's for %ds: re-syncing with them",
+        ns.MyName(), hosts[1].name, ns.Now() - mismatchSince)
+      mismatchSince = nil
+      StartHandshake(false, hosts[1], true) -- exact: a quick one isn't enough
+    end
   end
 end)
 
@@ -2052,8 +2425,11 @@ function ns.StatusRows()
   rows[#rows + 1] = { name = ns.MyName(), version = ns.VERSION, text = myText, color = myColor, rank = myRank,
     lastSync = ns.LastSync(), newest = newestTs > 0 and newestTs or nil, host = myHl > 0, me = true }
   for _, peer in pairs(ns.peers) do
-    if ns.IsPeerOnline(peer) and not peer.otherRealm then
-      local t, c, rank = Text(peer.st, peer.d, peer.w, peer.pg, peer.hl, Compatible(peer), peer.rx, peer.ph, peer.un)
+    if ns.IsPeerAway(peer) and not peer.otherRealm then
+      rows[#rows + 1] = { name = peer.name, version = peer.version, text = "no messages (in an instance)", color = "808080",
+        rank = 5, lastSync = peer.ls, newest = peer.nt, host = false }
+    elseif ns.IsPeerOnline(peer) and not peer.otherRealm then
+      local t, c, rank = Text(peer.st, ns.PrintOf(peer), peer.w, peer.pg, peer.hl, Compatible(peer), peer.rx, peer.ph, peer.un)
       rows[#rows + 1] = { name = peer.name, version = peer.version, text = t, color = c, rank = rank,
         lastSync = peer.ls, newest = peer.nt, host = (peer.hl or 0) > 0 }
     end

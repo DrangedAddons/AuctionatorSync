@@ -95,7 +95,7 @@ local function Gather()
         local a = Activity(peer.name, peer, master)
         if a then
           active[#active + 1] = a
-        elseif peer.d == master then
+        elseif ns.PrintOf(peer) == master then
           inSync[#inSync + 1] = peer.name
         else
           behind[#behind + 1] = peer.name

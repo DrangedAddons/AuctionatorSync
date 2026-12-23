@@ -13,7 +13,7 @@ local CTL = ChatThrottleLib
 -- Every route is capped at 255 bytes per message, header included: addon messages by the game,
 -- and Battle.net game data by ChatThrottleLib (the game allows ~4KB, the library doesn't).
 local MAX_MESSAGE = 255
-local REASSEMBLY_TIMEOUT = 300
+local REASSEMBLY_TIMEOUT = 900 -- a sender can be held up by a whole boss fight
 local CHANNEL_NAME = "AuctionatorSyncData"
 
 ns.peers = {} -- short name -> { name, version, proto, routes = {}, bnID, lastSeen, st, d, os, host }
@@ -161,6 +161,121 @@ end
 function ns.RefreshRosters() end -- kept for older callers; nothing to cache any more
 
 ----------------------------------------------------------------------------------------------
+-- Lockdown. During boss fights (and wherever else the game restricts addons) addon messages are
+-- refused and none arrive. That isn't anyone going offline or a host going quiet: everything
+-- waits, and carries on from where it was once messages flow again.
+
+local GetLockdown = C_ChatInfo and C_ChatInfo.InChatMessagingLockdown
+local LOCKDOWN, OFFLINE = 11, 12 -- Enum.SendAddonMessageResult, on clients without the names
+if Enum and Enum.SendAddonMessageResult then
+  LOCKDOWN = Enum.SendAddonMessageResult.AddOnMessageLockdown or LOCKDOWN
+  OFFLINE = Enum.SendAddonMessageResult.TargetOffline or OFFLINE
+end
+local pausedSince      -- server time the lockdown started, or nil
+local refusedUntil = 0 -- a send was refused for lockdown: treat it as one until then
+local whenResumed = {} -- to run once messages flow again
+ns.resumedAt = 0       -- when the last lockdown ended: silence is counted from here at the earliest
+
+local function Resume()
+  local since = pausedSince
+  pausedSince = nil
+  ns.resumedAt = ns.Now()
+  for _, peer in pairs(ns.peers) do
+    if peer.lastSeen and since - peer.lastSeen < ns.OFFLINE_AFTER then peer.lastSeen = ns.resumedAt end
+  end
+  local fns = whenResumed
+  whenResumed = {}
+  for _, fn in ipairs(fns) do
+    local ok, err = pcall(fn)
+    if not ok then ns.Log("after a messaging lockdown: %s", tostring(err)) end
+  end
+  if ns.AnnounceState then ns.AnnounceState() end
+end
+
+-- Starts with a message actually being refused (chat can be restricted where addon messages still
+-- work) and lasts while the game says it's restricted.
+function ns.Paused()
+  local on = GetTime() < refusedUntil or (pausedSince ~= nil and GetLockdown ~= nil and GetLockdown())
+  if on and not pausedSince then
+    pausedSince = ns.Now()
+  elseif not on and pausedSince then
+    Resume()
+  end
+  return pausedSince ~= nil
+end
+
+-- fn() now, or as soon as the lockdown ends.
+function ns.WhenResumed(fn)
+  if ns.Paused() then whenResumed[#whenResumed + 1] = fn else fn() end
+end
+
+C_Timer.NewTicker(2, ns.Paused)
+
+----------------------------------------------------------------------------------------------
+-- What the other side can read. Players say so in their STATE (cp):
+--   2 = compact price lists, binary messages and the exact compare (1.6.0+)
+
+local function CanDo(peer, level) return peer ~= nil and (peer.cp or 1) >= level end
+ns.CanDo = CanDo
+
+-- Everyone a broadcast is meant for.
+function ns.EveryoneCan(level)
+  for _, peer in pairs(ns.peers) do
+    if ns.IsPeerOnline(peer) and not peer.otherRealm and ns.IsCompatible(peer) and not CanDo(peer, level) then
+      return false
+    end
+  end
+  return true
+end
+
+function ns.TargetCan(target, level)
+  if not target or not target.name then return ns.EveryoneCan(level) end
+  return CanDo(ns.peers[ns.ShortName(target.name)], level)
+end
+
+-- Binary messages are only used once this client has shown it carries them untouched: at login
+-- we send ourselves every byte there is, and compare what comes back (guild and channel
+-- messages are echoed to their sender). Until then, or if it doesn't match: base64.
+local binaryWorks = false
+local TEST = {}
+do
+  local low, high = {}, {}
+  for i = 1, 127 do low[i] = string.char(i) end
+  for i = 255, 128, -1 do high[#high + 1] = string.char(i) end
+  TEST[1] = "|cff|H|T|K|n|r||" .. table.concat(low)
+  TEST[2] = table.concat(high) .. "\195\40\226\130\240\159"
+end
+local testGot = {}
+
+local function BinaryTest()
+  local kind, target
+  if IsInGuild() then
+    kind = "GUILD"
+  elseif ns.channelId then
+    kind, target = "CHANNEL", tostring(ns.channelId)
+  else
+    return
+  end
+  for i, bytes in ipairs(TEST) do
+    CTL:SendAddonMessage("ALERT", ns.PREFIX, "T" .. i .. ":" .. ns.SESSION .. ":" .. bytes, kind, target, "AucSyncTest")
+  end
+end
+
+local function BinaryEcho(text)
+  local i, sid, bytes = text:match("^T(%d):(%x+):(.*)$")
+  if not i then return false end
+  i = tonumber(i)
+  if sid == ns.SESSION and TEST[i] == bytes then
+    testGot[i] = true
+    binaryWorks = testGot[1] and testGot[2] or false
+  end
+  return true
+end
+ns.On("PLAYER_ENTERING_WORLD", function()
+  if not binaryWorks then C_Timer.After(5, function() if ns.canEncode then BinaryTest() end end) end
+end)
+
+----------------------------------------------------------------------------------------------
 -- Sending
 
 -- short name -> when we last whispered them addon data (to recognise "No player named..." errors)
@@ -195,17 +310,38 @@ function ns.SentTo(peer)
   return short and sentDirect[short] or 0
 end
 
+-- Someone we send to isn't there any more.
+local function PeerLeft(short, why)
+  local peer = ns.peers[short]
+  if not peer or peer.gone then return end
+  peer.gone = true
+  peer.lastHeard = nil
+  ns.Log("%s is offline (%s)", peer.name, why)
+  if ns.CancelTransfersTo then ns.CancelTransfersTo(peer.name, "they went offline") end
+  if ns.AnnounceState then ns.AnnounceState() end
+end
+
+-- "I'm here" and state messages are out of date a moment later: never sent again or held back.
+local MOMENTARY = { HELLO = true, STATE = true }
+local CHUNK_TRIES = 5
+
 -- target = { kind = "GUILD" | "CHANNEL" } | { kind = "WHISPER", name } | { kind = "BN", id, name }
--- onSent(ok): called once the message's last chunk has gone out (the throttle queues them).
--- ok is false if the game refused any chunk: the receiver can't rebuild it, so send it again.
+-- onSent(ok): called once every chunk has gone out (the throttle queues them). A chunk the game
+-- refuses is sent again by itself, after the lockdown if that's why; ok is false if one kept
+-- failing or the player left (the receiver can't rebuild the message).
 function ns.Send(target, msg, prio, id, onSent)
   if not target then return end
+  local momentary = MOMENTARY[msg.t]
+  if momentary and ns.Paused() then
+    if onSent then C_Timer.After(0, function() onSent(false) end) end
+    return
+  end
   msg.v = ns.VERSION
   msg.mv = ns.MIN_VERSION -- so an older copy can tell its player it's being ignored
   msg.p = ns.PROTOCOL
   msg.sid = ns.SESSION
   msg.n = UnitName("player") -- Battle.net doesn't always give the receiver our character name
-  local text = ns.Encode(msg)
+  local text = ns.Encode(msg, binaryWorks and not momentary and target.kind ~= "BN" and ns.TargetCan(target, 2))
   if not text then return end
   id = id or NextId()
   prio = prio or "NORMAL"
@@ -213,30 +349,49 @@ function ns.Send(target, msg, prio, id, onSent)
   local size = MAX_MESSAGE - (#id + 3 + 2 * #tostring(math.ceil(#text / 200)))
   local total = math.ceil(#text / size)
   local direct = (target.kind == "WHISPER" or target.kind == "BN") and target.name and ns.ShortName(target.name)
-  local failed = false
-  local ok, err = pcall(function()
-    for i = 1, total do
-      local chunk = id .. ":" .. i .. ":" .. total .. ":" .. text:sub((i - 1) * size + 1, i * size)
-      local last = i == total
-      local cb = (direct or (last and onSent)) and function(_, didSend)
-        if didSend == false then
-          failed = true
-        elseif direct then
-          sentDirect[direct] = ns.Now()
-        end
-        if last and onSent then onSent(not failed) end
-      end or nil
-      if target.kind == "BN" then
-        CTL:BNSendGameData(prio, ns.PREFIX, chunk, "WHISPER", target.id, "AucSync" .. target.id, cb)
-      elseif target.kind == "WHISPER" then
-        whispered[ns.ShortName(target.name)] = GetTime()
-        CTL:SendAddonMessage(prio, ns.PREFIX, chunk, "WHISPER", target.name, "AucSync" .. target.name, cb)
-      elseif target.kind == "CHANNEL" then
-        CTL:SendAddonMessage(prio, ns.PREFIX, chunk, "CHANNEL", tostring(target.channel), "AucSyncChannel", cb)
+  local failed, left = false, total
+  local SendChunk
+  local function Settled(good)
+    if not good then failed = true end
+    left = left - 1
+    if left == 0 and onSent then onSent(not failed) end
+  end
+  SendChunk = function(i, try)
+    if failed then return Settled(false) end
+    local chunk = id .. ":" .. i .. ":" .. total .. ":" .. text:sub((i - 1) * size + 1, i * size)
+    local function cb(_, didSend, result)
+      if didSend ~= false then
+        if direct then sentDirect[direct] = ns.Now() end
+        return Settled(true)
+      end
+      if result == LOCKDOWN then
+        refusedUntil = GetTime() + (GetLockdown and 1 or 10)
+        ns.Paused()
+        if momentary then return Settled(false) end
+        ns.WhenResumed(function() SendChunk(i, try) end)
+      elseif result == OFFLINE and direct then
+        -- on the next frame: this can run in the middle of whatever is sending
+        C_Timer.After(0, function() PeerLeft(direct, "not reachable") end)
+        Settled(false)
+      elseif try < CHUNK_TRIES and not momentary then
+        C_Timer.After(2 * try, function() SendChunk(i, try + 1) end)
       else
-        CTL:SendAddonMessage(prio, ns.PREFIX, chunk, "GUILD", nil, "AucSyncGuild", cb)
+        Settled(false)
       end
     end
+    if target.kind == "BN" then
+      CTL:BNSendGameData(prio, ns.PREFIX, chunk, "WHISPER", target.id, "AucSync" .. target.id, cb)
+    elseif target.kind == "WHISPER" then
+      whispered[ns.ShortName(target.name)] = GetTime()
+      CTL:SendAddonMessage(prio, ns.PREFIX, chunk, "WHISPER", target.name, "AucSync" .. target.name, cb)
+    elseif target.kind == "CHANNEL" then
+      CTL:SendAddonMessage(prio, ns.PREFIX, chunk, "CHANNEL", tostring(target.channel), "AucSyncChannel", cb)
+    else
+      CTL:SendAddonMessage(prio, ns.PREFIX, chunk, "GUILD", nil, "AucSyncGuild", cb)
+    end
+  end
+  local ok, err = pcall(function()
+    for i = 1, total do SendChunk(i, 1) end
   end)
   if not ok then
     ns.Log("couldn't send to %s: %s", RouteName(target), tostring(err))
@@ -251,18 +406,30 @@ end
 -- player reached twice only handles it once.
 function ns.Broadcast(msg, prio, discover, onSent)
   local id = NextId()
-  -- onSent fires once, when the first route has actually sent it
-  local fired = false
-  local function Sent()
-    if onSent and not fired then
-      fired = true
-      onSent()
+  -- onSent(ok) fires once, when every route is done with it. ok unless no route got it out.
+  local waiting, anyOk, allStarted = 0, false, false
+  local function Check()
+    if onSent and allStarted and waiting == 0 then
+      local fn = onSent
+      onSent = nil
+      fn(anyOk)
+    end
+  end
+  local function Sent(ok)
+    waiting = waiting - 1
+    anyOk = anyOk or ok
+    Check()
+  end
+  local function Send(target)
+    waiting = waiting + 1
+    if not ns.Send(target, msg, prio, id, Sent) and not (MOMENTARY[msg.t] and ns.Paused()) then
+      Sent(false) -- couldn't even be queued: it won't report back
     end
   end
   local covered = {}
   local routes = {}
   if IsInGuild() then
-    ns.Send({ kind = "GUILD" }, msg, prio, id, Sent)
+    Send({ kind = "GUILD" })
     routes[#routes + 1] = "guild"
   end
   -- The hidden channel: always when looking for people (discover), otherwise only if someone
@@ -282,7 +449,7 @@ function ns.Broadcast(msg, prio, discover, onSent)
     ns.channelId = (cid and cid > 0) and cid or nil
   end
   if ns.channelId and needChannel then
-    ns.Send({ kind = "CHANNEL", channel = ns.channelId }, msg, prio, id, Sent)
+    Send({ kind = "CHANNEL", channel = ns.channelId })
     routes[#routes + 1] = "channel"
   end
   for short, peer in pairs(ns.peers) do
@@ -292,7 +459,7 @@ function ns.Broadcast(msg, prio, discover, onSent)
   local function Direct(target, short)
     if covered[short] or ns.IsMe(target.name) then return end
     covered[short] = true
-    ns.Send(target, msg, prio, id, Sent)
+    Send(target)
     direct = direct + 1
   end
   for short, peer in pairs(ns.peers) do
@@ -303,6 +470,8 @@ function ns.Broadcast(msg, prio, discover, onSent)
     for _, f in ipairs(BNetFriends()) do Direct({ kind = "BN", id = f.id, name = f.name }, ns.ShortName(f.name)) end
   end
   if direct > 0 then routes[#routes + 1] = ns.Plural(direct, "player") .. " directly" end
+  allStarted = true
+  C_Timer.After(0, Check) -- (nobody to send to, or it all went out at once)
   return table.concat(routes, ", ")
 end
 
@@ -317,10 +486,24 @@ end
 ----------------------------------------------------------------------------------------------
 -- Who's online
 
-local OFFLINE_AFTER = 200 -- seconds without a heartbeat
+ns.OFFLINE_AFTER = 200 -- seconds without a heartbeat
+local AWAY_FOR = 900   -- in an instance: a boss fight keeps them silent longer than that
+
+-- Silent, for as long as messages could have arrived (a lockdown of our own doesn't count).
+local function SilentFor(peer)
+  return (pausedSince or ns.Now()) - peer.lastSeen
+end
 
 function ns.IsPeerOnline(peer)
-  return peer.lastSeen ~= nil and ns.Now() - peer.lastSeen < OFFLINE_AFTER and not peer.gone
+  return peer.lastSeen ~= nil and SilentFor(peer) < ns.OFFLINE_AFTER and not peer.gone
+end
+
+-- Went silent inside an instance: most likely in a boss fight, not gone. Nothing is sent to them
+-- and they don't count for the master list, but they aren't called offline either.
+function ns.IsPeerAway(peer)
+  if peer.gone or not peer.lastSeen or not peer.ii then return false end
+  local silent = SilentFor(peer)
+  return silent >= ns.OFFLINE_AFTER and silent < AWAY_FOR
 end
 
 ----------------------------------------------------------------------------------------------
@@ -429,6 +612,7 @@ end
 
 ns.On("CHAT_MSG_ADDON", function(prefix, text, channel, sender)
   if prefix ~= ns.PREFIX or not sender then return end
+  if BinaryEcho(text) then return end
   local route = (channel == "GUILD" and "guild") or (channel == "WHISPER" and "whisper")
     or (channel == "CHANNEL" and "channel")
   if not route then return end
@@ -455,13 +639,7 @@ end
 
 ns.On("CHAT_MSG_SYSTEM", function(text)
   local short = WhisperFailed(text)
-  local peer = short and ns.peers[short]
-  if not peer or peer.gone then return end
-  peer.gone = true
-  peer.lastHeard = nil
-  ns.Log("%s is offline (whisper failed)", peer.name)
-  if ns.CancelTransfersTo then ns.CancelTransfersTo(peer.name, "they went offline") end
-  if ns.AnnounceState then ns.AnnounceState() end
+  if short then PeerLeft(short, "whisper failed") end
 end)
 
 if ChatFrame_AddMessageEventFilter then

@@ -1,5 +1,7 @@
 -- Lua table <-> addon-channel-safe text: CBOR, Deflate, then base64 (all Blizzard's
 -- C_EncodingUtil, which every Forever client has; base64 falls back to Lua if missing).
+-- binary = true: "!" and the compressed bytes themselves instead of base64, a quarter smaller.
+-- A message can hold any byte but 0, so 0 and 1 are escaped. Comm.lua decides when that's used.
 local _, ns = ...
 
 local E = C_EncodingUtil
@@ -51,11 +53,14 @@ end
 local Base64Encode = (E and E.EncodeBase64) or LuaBase64Encode
 local Base64Decode = (E and E.DecodeBase64) or LuaBase64Decode
 
-function ns.Encode(tbl)
+local ESCAPE, UNESCAPE = { ["\0"] = "\1\1", ["\1"] = "\1\2" }, { ["\1"] = "\0", ["\2"] = "\1" }
+
+function ns.Encode(tbl, binary)
   if not CAN_ENCODE then return nil end
   local ok, text = pcall(function()
     local cbor = E.SerializeCBOR(tbl)
     local packed = E.CompressString(cbor, Enum.CompressionMethod.Deflate)
+    if binary then return "!" .. packed:gsub("[%z\1]", ESCAPE) end
     return Base64Encode(packed)
   end)
   if ok then return text end
@@ -65,7 +70,12 @@ end
 function ns.Decode(text)
   if not CAN_ENCODE or type(text) ~= "string" then return nil end
   local ok, tbl = pcall(function()
-    local packed = Base64Decode(text)
+    local packed
+    if text:sub(1, 1) == "!" then
+      packed = text:sub(2):gsub("\1([\1\2])", UNESCAPE)
+    else
+      packed = Base64Decode(text)
+    end
     local cbor = packed and E.DecompressString(packed, Enum.CompressionMethod.Deflate)
     return cbor and E.DeserializeCBOR(cbor)
   end)
